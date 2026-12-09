@@ -1,0 +1,508 @@
+//@version=6
+indicator("QE Ultimate UT Bot Screener", shorttitle="QE UT Screener", overlay=true)
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Independent implementation of the PUBLICLY DOCUMENTED Ultimate UT Bot Screener
+// behaviour (QuantNomad docs). NOT QuantNomad source code. [ASSUMPTION] marks
+// undocumented choices. UT engine runs on the CHART timeframe for every symbol.
+// Request budget: 40 static request.security calls (one tuple per symbol).
+// Disabled slots are routed to the chart symbol, which TradingView de-duplicates.
+// Trade engine = always-in-market UT reversal, signal on confirmed close,
+// fill at NEXT bar open (same model as the QE UT Pro strategy defaults),
+// no commission/slippage — Net Profit / PF here are GROSS of costs.
+// ─────────────────────────────────────────────────────────────────────────────
+
+G1 = "UT Bot"
+keyValue = input.float(1.0, "Key Value (ATR Multiplier)", minval=0.1, step=0.1, group=G1)
+atrLen   = input.int(10, "ATR Length", minval=1, group=G1)
+
+G2 = "Backtest & Units"
+tradeNum = input.int(1000, "Trade Number (last X trades)", minval=1, maxval=5000, group=G2)
+pnlType  = input.string("Abs", "P&L Units", options=["Abs", "Percent", "ATR"], group=G2, tooltip="Abs = price points (not $ — multiply by point value yourself).")
+pnlAtr   = input.int(14, "P&L ATR Length", minval=1, group=G2)
+distType = input.string("Abs", "Move To Revert Units", options=["Abs", "Percent", "ATR"], group=G2)
+
+COLS = "Price,UT Signal,Move To Revert,Revert Prob,Trade History,Total Trades,Current P&L,Trade Avg P&L,Trade Prof,Profit Factor,Net Profit,Max DD,Avg Bars in Trades"
+G3 = "Columns (Symbol is always first)"
+col2 = input.string("Price", "Column 02", options=["Price", "UT Signal", "Move To Revert", "Revert Prob", "Trade History", "Total Trades", "Current P&L", "Trade Avg P&L", "Trade Prof", "Profit Factor", "Net Profit", "Max DD", "Avg Bars in Trades"], group=G3)
+col3 = input.string("UT Signal", "Column 03", options=["Price", "UT Signal", "Move To Revert", "Revert Prob", "Trade History", "Total Trades", "Current P&L", "Trade Avg P&L", "Trade Prof", "Profit Factor", "Net Profit", "Max DD", "Avg Bars in Trades"], group=G3)
+col4 = input.string("Current P&L", "Column 04", options=["Price", "UT Signal", "Move To Revert", "Revert Prob", "Trade History", "Total Trades", "Current P&L", "Trade Avg P&L", "Trade Prof", "Profit Factor", "Net Profit", "Max DD", "Avg Bars in Trades"], group=G3)
+col5 = input.string("Move To Revert", "Column 05", options=["Price", "UT Signal", "Move To Revert", "Revert Prob", "Trade History", "Total Trades", "Current P&L", "Trade Avg P&L", "Trade Prof", "Profit Factor", "Net Profit", "Max DD", "Avg Bars in Trades"], group=G3)
+col6 = input.string("Trade History", "Column 06", options=["Price", "UT Signal", "Move To Revert", "Revert Prob", "Trade History", "Total Trades", "Current P&L", "Trade Avg P&L", "Trade Prof", "Profit Factor", "Net Profit", "Max DD", "Avg Bars in Trades"], group=G3)
+
+G4 = "Filters (a symbol must pass ALL enabled filters)"
+fEn2 = input.bool(false, "Col 02", inline="f2", group=G4)
+fLo2 = input.float(0, "min", inline="f2", group=G4)
+fHi2 = input.float(999999999999, "max", inline="f2", group=G4)
+fEn3 = input.bool(false, "Col 03", inline="f3", group=G4)
+fLo3 = input.float(0, "min", inline="f3", group=G4)
+fHi3 = input.float(999999999999, "max", inline="f3", group=G4)
+fEn4 = input.bool(false, "Col 04", inline="f4", group=G4)
+fLo4 = input.float(0, "min", inline="f4", group=G4)
+fHi4 = input.float(999999999999, "max", inline="f4", group=G4)
+fEn5 = input.bool(false, "Col 05", inline="f5", group=G4)
+fLo5 = input.float(0, "min", inline="f5", group=G4)
+fHi5 = input.float(999999999999, "max", inline="f5", group=G4)
+fEn6 = input.bool(false, "Col 06", inline="f6", group=G4)
+fLo6 = input.float(0, "min", inline="f6", group=G4)
+fHi6 = input.float(999999999999, "max", inline="f6", group=G4)
+sortCol = input.string("Unsorted", "Sort by", options=["Unsorted", "Col 02", "Col 03", "Col 04", "Col 05", "Col 06"], group=G4,
+     tooltip="UT Signal sorts by its numeric code: long now=+1, short now=-1, long X bars ago=X+1, short X bars ago=-X-1. Trade History is visual only and cannot be filtered.")
+sortDir = input.string("Descending", "Sort order", options=["Ascending", "Descending"], group=G4)
+
+G5 = "Style"
+tblPos  = input.string("Middle Right", "Table Location", options=["Top Left", "Top Center", "Top Right", "Middle Left", "Middle Center", "Middle Right", "Bottom Left", "Bottom Center", "Bottom Right"], group=G5)
+tblSize = input.string("Small", "Table Size", options=["Auto", "Huge", "Large", "Normal", "Small", "Tiny"], group=G5)
+cHead   = input.color(#334155, "Header", group=G5)
+cCell   = input.color(#0b0f17, "Cell", group=G5)
+cText   = input.color(color.white, "Text", group=G5)
+cPos    = input.color(#22c55e, "Positive", group=G5)
+cNeg    = input.color(#ef4444, "Negative", group=G5)
+cHi     = input.color(color.new(#14b8a6, 50), "Filter Highlight", group=G5)
+
+G6 = "Alerts"
+alertFmt = input.string("Only Symbol", "Alert Message", options=["Only Symbol", "With Values"], group=G6,
+     tooltip="Create ONE alert: condition = this indicator, 'Any alert() function call'. Fires at bar close when >=1 symbol passes the filters.")
+
+GS = "Symbols (uncheck to disable)"
+e01 = input.bool(true, "", inline="s01", group=GS)
+s01 = input.symbol("BINANCE:BTCUSDT", "#01", inline="s01", group=GS)
+e02 = input.bool(true, "", inline="s02", group=GS)
+s02 = input.symbol("BINANCE:ETHUSDT", "#02", inline="s02", group=GS)
+e03 = input.bool(true, "", inline="s03", group=GS)
+s03 = input.symbol("BINANCE:BNBUSDT", "#03", inline="s03", group=GS)
+e04 = input.bool(true, "", inline="s04", group=GS)
+s04 = input.symbol("BINANCE:SOLUSDT", "#04", inline="s04", group=GS)
+e05 = input.bool(true, "", inline="s05", group=GS)
+s05 = input.symbol("BINANCE:XRPUSDT", "#05", inline="s05", group=GS)
+e06 = input.bool(true, "", inline="s06", group=GS)
+s06 = input.symbol("BINANCE:ADAUSDT", "#06", inline="s06", group=GS)
+e07 = input.bool(true, "", inline="s07", group=GS)
+s07 = input.symbol("BINANCE:DOGEUSDT", "#07", inline="s07", group=GS)
+e08 = input.bool(true, "", inline="s08", group=GS)
+s08 = input.symbol("BINANCE:AVAXUSDT", "#08", inline="s08", group=GS)
+e09 = input.bool(true, "", inline="s09", group=GS)
+s09 = input.symbol("BINANCE:LINKUSDT", "#09", inline="s09", group=GS)
+e10 = input.bool(true, "", inline="s10", group=GS)
+s10 = input.symbol("BINANCE:LTCUSDT", "#10", inline="s10", group=GS)
+e11 = input.bool(true, "", inline="s11", group=GS)
+s11 = input.symbol("BINANCE:DOTUSDT", "#11", inline="s11", group=GS)
+e12 = input.bool(true, "", inline="s12", group=GS)
+s12 = input.symbol("BINANCE:TRXUSDT", "#12", inline="s12", group=GS)
+e13 = input.bool(true, "", inline="s13", group=GS)
+s13 = input.symbol("BINANCE:ATOMUSDT", "#13", inline="s13", group=GS)
+e14 = input.bool(true, "", inline="s14", group=GS)
+s14 = input.symbol("BINANCE:UNIUSDT", "#14", inline="s14", group=GS)
+e15 = input.bool(true, "", inline="s15", group=GS)
+s15 = input.symbol("BINANCE:ETCUSDT", "#15", inline="s15", group=GS)
+e16 = input.bool(true, "", inline="s16", group=GS)
+s16 = input.symbol("BINANCE:XLMUSDT", "#16", inline="s16", group=GS)
+e17 = input.bool(true, "", inline="s17", group=GS)
+s17 = input.symbol("BINANCE:BCHUSDT", "#17", inline="s17", group=GS)
+e18 = input.bool(true, "", inline="s18", group=GS)
+s18 = input.symbol("BINANCE:FILUSDT", "#18", inline="s18", group=GS)
+e19 = input.bool(true, "", inline="s19", group=GS)
+s19 = input.symbol("BINANCE:APTUSDT", "#19", inline="s19", group=GS)
+e20 = input.bool(true, "", inline="s20", group=GS)
+s20 = input.symbol("BINANCE:NEARUSDT", "#20", inline="s20", group=GS)
+e21 = input.bool(true, "", inline="s21", group=GS)
+s21 = input.symbol("BINANCE:ARBUSDT", "#21", inline="s21", group=GS)
+e22 = input.bool(true, "", inline="s22", group=GS)
+s22 = input.symbol("BINANCE:OPUSDT", "#22", inline="s22", group=GS)
+e23 = input.bool(true, "", inline="s23", group=GS)
+s23 = input.symbol("BINANCE:INJUSDT", "#23", inline="s23", group=GS)
+e24 = input.bool(true, "", inline="s24", group=GS)
+s24 = input.symbol("BINANCE:SUIUSDT", "#24", inline="s24", group=GS)
+e25 = input.bool(true, "", inline="s25", group=GS)
+s25 = input.symbol("BINANCE:TIAUSDT", "#25", inline="s25", group=GS)
+e26 = input.bool(false, "", inline="s26", group=GS)
+s26 = input.symbol("CME_MINI:ES1!", "#26", inline="s26", group=GS)
+e27 = input.bool(false, "", inline="s27", group=GS)
+s27 = input.symbol("CME_MINI:NQ1!", "#27", inline="s27", group=GS)
+e28 = input.bool(false, "", inline="s28", group=GS)
+s28 = input.symbol("COMEX:GC1!", "#28", inline="s28", group=GS)
+e29 = input.bool(false, "", inline="s29", group=GS)
+s29 = input.symbol("COMEX:SI1!", "#29", inline="s29", group=GS)
+e30 = input.bool(false, "", inline="s30", group=GS)
+s30 = input.symbol("AMEX:SPY", "#30", inline="s30", group=GS)
+e31 = input.bool(false, "", inline="s31", group=GS)
+s31 = input.symbol("NASDAQ:QQQ", "#31", inline="s31", group=GS)
+e32 = input.bool(false, "", inline="s32", group=GS)
+s32 = input.symbol("NASDAQ:AAPL", "#32", inline="s32", group=GS)
+e33 = input.bool(false, "", inline="s33", group=GS)
+s33 = input.symbol("NASDAQ:MSFT", "#33", inline="s33", group=GS)
+e34 = input.bool(false, "", inline="s34", group=GS)
+s34 = input.symbol("NASDAQ:NVDA", "#34", inline="s34", group=GS)
+e35 = input.bool(false, "", inline="s35", group=GS)
+s35 = input.symbol("NASDAQ:TSLA", "#35", inline="s35", group=GS)
+e36 = input.bool(false, "", inline="s36", group=GS)
+s36 = input.symbol("NASDAQ:AMZN", "#36", inline="s36", group=GS)
+e37 = input.bool(false, "", inline="s37", group=GS)
+s37 = input.symbol("NASDAQ:META", "#37", inline="s37", group=GS)
+e38 = input.bool(false, "", inline="s38", group=GS)
+s38 = input.symbol("NASDAQ:GOOGL", "#38", inline="s38", group=GS)
+e39 = input.bool(false, "", inline="s39", group=GS)
+s39 = input.symbol("FX:EURUSD", "#39", inline="s39", group=GS)
+e40 = input.bool(false, "", inline="s40", group=GS)
+s40 = input.symbol("FX:GBPUSD", "#40", inline="s40", group=GS)
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Math helpers
+// ─────────────────────────────────────────────────────────────────────────────
+f_ncdf(float x) =>
+    float t = 1.0 / (1.0 + 0.2316419 * math.abs(x))
+    float d = 0.3989423 * math.exp(-x * x / 2.0)
+    float q = d * t * (0.3193815 + t * (-0.3565638 + t * (1.781478 + t * (-1.821256 + t * 1.330274))))
+    x > 0 ? 1.0 - q : q
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Per-symbol engine — evaluated inside each request.security context
+// Returns: price, sigCode, moveToRevert, revertProb%, histBits, total, curPnl,
+//          avgPnl, win%, profitFactor, net, maxDD, avgBars
+// ─────────────────────────────────────────────────────────────────────────────
+f_screen() =>
+    float atrV = ta.atr(atrLen)
+    float pAtr = ta.atr(pnlAtr)
+    float d    = keyValue * atrV
+    var float t = na
+    float p = t
+    t := na(d) ? na : na(p) ? close - d : close > p and close[1] > p ? math.max(p, close - d) : close < p and close[1] < p ? math.min(p, close + d) : close > p ? close - d : close + d
+    var int dir = 0
+    int prevDir = dir
+    dir := na(t) ? dir : close > t ? 1 : close < t ? -1 : dir
+    bool flip = dir != prevDir and prevDir != 0
+
+    var int flipBar = na
+    if flip
+        flipBar := bar_index
+    float sigCode = na(flipBar) ? na : dir * (bar_index - flipBar + 1)
+
+    // trade engine: flip on bar N (close) -> fill at open of bar N+1
+    var int   pend    = 0
+    var int   posDir  = 0
+    var float entryPx = na
+    var float entryAt = na
+    var int   entryBi = na
+    var array<float> pnls = array.new<float>()
+    var array<int>   held = array.new<int>()
+    var array<int>   last5 = array.new<int>()
+    var int totalAll = 0
+    if pend != 0
+        if posDir != 0
+            totalAll += 1
+            float rawC = (open - entryPx) * posDir
+            float vC = pnlType == "Percent" ? rawC / entryPx * 100.0 : pnlType == "ATR" ? rawC / entryAt : rawC
+            array.push(pnls, vC)
+            array.push(held, bar_index - entryBi)
+            array.push(last5, vC > 0 ? 1 : 0)
+            if array.size(pnls) > tradeNum
+                array.shift(pnls)
+                array.shift(held)
+            if array.size(last5) > 5
+                array.shift(last5)
+        posDir  := pend
+        entryPx := open
+        entryAt := pAtr[1]
+        entryBi := bar_index
+        pend    := 0
+    if flip and barstate.isconfirmed
+        pend := dir
+
+    float net = 0.0
+    float gp = 0.0
+    float gl = 0.0
+    float wins = 0.0
+    float sumB = 0.0
+    float eq = 0.0
+    float peak = 0.0
+    float mdd = 0.0
+    int n = array.size(pnls)
+    if barstate.islast and n > 0
+        for i = 0 to n - 1
+            float v = array.get(pnls, i)
+            net += v
+            gp += math.max(v, 0.0)
+            gl += math.max(-v, 0.0)
+            wins += v > 0 ? 1.0 : 0.0
+            sumB += array.get(held, i)
+            eq += v
+            peak := math.max(peak, eq)
+            mdd := math.max(mdd, peak - eq)
+    float avgPnl = n > 0 ? net / n : na
+    float winPct = n > 0 ? wins / n * 100.0 : na
+    float pf     = gl > 0 ? gp / gl : na
+    float avgB   = n > 0 ? sumB / n : na
+
+    float rawO = posDir != 0 ? (close - entryPx) * posDir : na
+    float curPnl = na(rawO) ? na : pnlType == "Percent" ? rawO / entryPx * 100.0 : pnlType == "ATR" ? rawO / entryAt : rawO
+
+    // Move To Revert [ASSUMPTION]: signed move this bar's close needs to cross the
+    // PREVIOUS stop (the level that flips the state on this bar). Negative = down.
+    float mvRaw = na(p) or dir == 0 ? na : p - close
+    float mv = na(mvRaw) ? na : distType == "Percent" ? mvRaw / close * 100.0 : distType == "ATR" ? mvRaw / atrV : mvRaw
+    // Revert Prob [ASSUMPTION — heuristic, not calibrated]: driftless random walk,
+    // per-bar sigma ~ ATR, scaled by sqrt(remaining bar fraction); reflection
+    // principle P(touch) = 2*(1-Phi(|dist|/sigma)). 0 on closed bars.
+    float tfMs   = timeframe.in_seconds() * 1000.0
+    float remain = math.max(0.0, math.min(1.0, (time_close - timenow) / tfMs))
+    float sig    = atrV * math.sqrt(remain)
+    float prob   = na(mvRaw) ? na : remain <= 0 or sig <= 0 ? 0.0 : math.min(100.0, 200.0 * (1.0 - f_ncdf(math.abs(mvRaw) / sig)))
+
+    int bits = 0
+    int m5 = array.size(last5)
+    if m5 > 0
+        for i = 0 to m5 - 1
+            bits := bits * 2 + array.get(last5, i)
+    bits := m5 > 0 ? m5 * 100 + bits : 0
+
+    [close, sigCode, mv, prob, float(bits), float(totalAll), curPnl, avgPnl, winPct, pf, net, mdd, avgB]
+
+[pr01,sg01,mv01,pb01,hb01,tt01,cp01,ap01,wp01,pf01,nt01,dd01,ab01] = request.security(e01 ? s01 : syminfo.tickerid, timeframe.period, f_screen(), lookahead=barmerge.lookahead_off)
+[pr02,sg02,mv02,pb02,hb02,tt02,cp02,ap02,wp02,pf02,nt02,dd02,ab02] = request.security(e02 ? s02 : syminfo.tickerid, timeframe.period, f_screen(), lookahead=barmerge.lookahead_off)
+[pr03,sg03,mv03,pb03,hb03,tt03,cp03,ap03,wp03,pf03,nt03,dd03,ab03] = request.security(e03 ? s03 : syminfo.tickerid, timeframe.period, f_screen(), lookahead=barmerge.lookahead_off)
+[pr04,sg04,mv04,pb04,hb04,tt04,cp04,ap04,wp04,pf04,nt04,dd04,ab04] = request.security(e04 ? s04 : syminfo.tickerid, timeframe.period, f_screen(), lookahead=barmerge.lookahead_off)
+[pr05,sg05,mv05,pb05,hb05,tt05,cp05,ap05,wp05,pf05,nt05,dd05,ab05] = request.security(e05 ? s05 : syminfo.tickerid, timeframe.period, f_screen(), lookahead=barmerge.lookahead_off)
+[pr06,sg06,mv06,pb06,hb06,tt06,cp06,ap06,wp06,pf06,nt06,dd06,ab06] = request.security(e06 ? s06 : syminfo.tickerid, timeframe.period, f_screen(), lookahead=barmerge.lookahead_off)
+[pr07,sg07,mv07,pb07,hb07,tt07,cp07,ap07,wp07,pf07,nt07,dd07,ab07] = request.security(e07 ? s07 : syminfo.tickerid, timeframe.period, f_screen(), lookahead=barmerge.lookahead_off)
+[pr08,sg08,mv08,pb08,hb08,tt08,cp08,ap08,wp08,pf08,nt08,dd08,ab08] = request.security(e08 ? s08 : syminfo.tickerid, timeframe.period, f_screen(), lookahead=barmerge.lookahead_off)
+[pr09,sg09,mv09,pb09,hb09,tt09,cp09,ap09,wp09,pf09,nt09,dd09,ab09] = request.security(e09 ? s09 : syminfo.tickerid, timeframe.period, f_screen(), lookahead=barmerge.lookahead_off)
+[pr10,sg10,mv10,pb10,hb10,tt10,cp10,ap10,wp10,pf10,nt10,dd10,ab10] = request.security(e10 ? s10 : syminfo.tickerid, timeframe.period, f_screen(), lookahead=barmerge.lookahead_off)
+[pr11,sg11,mv11,pb11,hb11,tt11,cp11,ap11,wp11,pf11,nt11,dd11,ab11] = request.security(e11 ? s11 : syminfo.tickerid, timeframe.period, f_screen(), lookahead=barmerge.lookahead_off)
+[pr12,sg12,mv12,pb12,hb12,tt12,cp12,ap12,wp12,pf12,nt12,dd12,ab12] = request.security(e12 ? s12 : syminfo.tickerid, timeframe.period, f_screen(), lookahead=barmerge.lookahead_off)
+[pr13,sg13,mv13,pb13,hb13,tt13,cp13,ap13,wp13,pf13,nt13,dd13,ab13] = request.security(e13 ? s13 : syminfo.tickerid, timeframe.period, f_screen(), lookahead=barmerge.lookahead_off)
+[pr14,sg14,mv14,pb14,hb14,tt14,cp14,ap14,wp14,pf14,nt14,dd14,ab14] = request.security(e14 ? s14 : syminfo.tickerid, timeframe.period, f_screen(), lookahead=barmerge.lookahead_off)
+[pr15,sg15,mv15,pb15,hb15,tt15,cp15,ap15,wp15,pf15,nt15,dd15,ab15] = request.security(e15 ? s15 : syminfo.tickerid, timeframe.period, f_screen(), lookahead=barmerge.lookahead_off)
+[pr16,sg16,mv16,pb16,hb16,tt16,cp16,ap16,wp16,pf16,nt16,dd16,ab16] = request.security(e16 ? s16 : syminfo.tickerid, timeframe.period, f_screen(), lookahead=barmerge.lookahead_off)
+[pr17,sg17,mv17,pb17,hb17,tt17,cp17,ap17,wp17,pf17,nt17,dd17,ab17] = request.security(e17 ? s17 : syminfo.tickerid, timeframe.period, f_screen(), lookahead=barmerge.lookahead_off)
+[pr18,sg18,mv18,pb18,hb18,tt18,cp18,ap18,wp18,pf18,nt18,dd18,ab18] = request.security(e18 ? s18 : syminfo.tickerid, timeframe.period, f_screen(), lookahead=barmerge.lookahead_off)
+[pr19,sg19,mv19,pb19,hb19,tt19,cp19,ap19,wp19,pf19,nt19,dd19,ab19] = request.security(e19 ? s19 : syminfo.tickerid, timeframe.period, f_screen(), lookahead=barmerge.lookahead_off)
+[pr20,sg20,mv20,pb20,hb20,tt20,cp20,ap20,wp20,pf20,nt20,dd20,ab20] = request.security(e20 ? s20 : syminfo.tickerid, timeframe.period, f_screen(), lookahead=barmerge.lookahead_off)
+[pr21,sg21,mv21,pb21,hb21,tt21,cp21,ap21,wp21,pf21,nt21,dd21,ab21] = request.security(e21 ? s21 : syminfo.tickerid, timeframe.period, f_screen(), lookahead=barmerge.lookahead_off)
+[pr22,sg22,mv22,pb22,hb22,tt22,cp22,ap22,wp22,pf22,nt22,dd22,ab22] = request.security(e22 ? s22 : syminfo.tickerid, timeframe.period, f_screen(), lookahead=barmerge.lookahead_off)
+[pr23,sg23,mv23,pb23,hb23,tt23,cp23,ap23,wp23,pf23,nt23,dd23,ab23] = request.security(e23 ? s23 : syminfo.tickerid, timeframe.period, f_screen(), lookahead=barmerge.lookahead_off)
+[pr24,sg24,mv24,pb24,hb24,tt24,cp24,ap24,wp24,pf24,nt24,dd24,ab24] = request.security(e24 ? s24 : syminfo.tickerid, timeframe.period, f_screen(), lookahead=barmerge.lookahead_off)
+[pr25,sg25,mv25,pb25,hb25,tt25,cp25,ap25,wp25,pf25,nt25,dd25,ab25] = request.security(e25 ? s25 : syminfo.tickerid, timeframe.period, f_screen(), lookahead=barmerge.lookahead_off)
+[pr26,sg26,mv26,pb26,hb26,tt26,cp26,ap26,wp26,pf26,nt26,dd26,ab26] = request.security(e26 ? s26 : syminfo.tickerid, timeframe.period, f_screen(), lookahead=barmerge.lookahead_off)
+[pr27,sg27,mv27,pb27,hb27,tt27,cp27,ap27,wp27,pf27,nt27,dd27,ab27] = request.security(e27 ? s27 : syminfo.tickerid, timeframe.period, f_screen(), lookahead=barmerge.lookahead_off)
+[pr28,sg28,mv28,pb28,hb28,tt28,cp28,ap28,wp28,pf28,nt28,dd28,ab28] = request.security(e28 ? s28 : syminfo.tickerid, timeframe.period, f_screen(), lookahead=barmerge.lookahead_off)
+[pr29,sg29,mv29,pb29,hb29,tt29,cp29,ap29,wp29,pf29,nt29,dd29,ab29] = request.security(e29 ? s29 : syminfo.tickerid, timeframe.period, f_screen(), lookahead=barmerge.lookahead_off)
+[pr30,sg30,mv30,pb30,hb30,tt30,cp30,ap30,wp30,pf30,nt30,dd30,ab30] = request.security(e30 ? s30 : syminfo.tickerid, timeframe.period, f_screen(), lookahead=barmerge.lookahead_off)
+[pr31,sg31,mv31,pb31,hb31,tt31,cp31,ap31,wp31,pf31,nt31,dd31,ab31] = request.security(e31 ? s31 : syminfo.tickerid, timeframe.period, f_screen(), lookahead=barmerge.lookahead_off)
+[pr32,sg32,mv32,pb32,hb32,tt32,cp32,ap32,wp32,pf32,nt32,dd32,ab32] = request.security(e32 ? s32 : syminfo.tickerid, timeframe.period, f_screen(), lookahead=barmerge.lookahead_off)
+[pr33,sg33,mv33,pb33,hb33,tt33,cp33,ap33,wp33,pf33,nt33,dd33,ab33] = request.security(e33 ? s33 : syminfo.tickerid, timeframe.period, f_screen(), lookahead=barmerge.lookahead_off)
+[pr34,sg34,mv34,pb34,hb34,tt34,cp34,ap34,wp34,pf34,nt34,dd34,ab34] = request.security(e34 ? s34 : syminfo.tickerid, timeframe.period, f_screen(), lookahead=barmerge.lookahead_off)
+[pr35,sg35,mv35,pb35,hb35,tt35,cp35,ap35,wp35,pf35,nt35,dd35,ab35] = request.security(e35 ? s35 : syminfo.tickerid, timeframe.period, f_screen(), lookahead=barmerge.lookahead_off)
+[pr36,sg36,mv36,pb36,hb36,tt36,cp36,ap36,wp36,pf36,nt36,dd36,ab36] = request.security(e36 ? s36 : syminfo.tickerid, timeframe.period, f_screen(), lookahead=barmerge.lookahead_off)
+[pr37,sg37,mv37,pb37,hb37,tt37,cp37,ap37,wp37,pf37,nt37,dd37,ab37] = request.security(e37 ? s37 : syminfo.tickerid, timeframe.period, f_screen(), lookahead=barmerge.lookahead_off)
+[pr38,sg38,mv38,pb38,hb38,tt38,cp38,ap38,wp38,pf38,nt38,dd38,ab38] = request.security(e38 ? s38 : syminfo.tickerid, timeframe.period, f_screen(), lookahead=barmerge.lookahead_off)
+[pr39,sg39,mv39,pb39,hb39,tt39,cp39,ap39,wp39,pf39,nt39,dd39,ab39] = request.security(e39 ? s39 : syminfo.tickerid, timeframe.period, f_screen(), lookahead=barmerge.lookahead_off)
+[pr40,sg40,mv40,pb40,hb40,tt40,cp40,ap40,wp40,pf40,nt40,dd40,ab40] = request.security(e40 ? s40 : syminfo.tickerid, timeframe.period, f_screen(), lookahead=barmerge.lookahead_off)
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Collect into a row store (only active symbols)
+// ─────────────────────────────────────────────────────────────────────────────
+var array<string> aSym = array.new<string>()
+var matrix<float> M = matrix.new<float>(0, 13)
+
+f_add(bool en, string sym, float a0, float a1, float a2, float a3, float a4, float a5, float a6, float a7, float a8, float a9, float a10, float a11, float a12) =>
+    if en
+        array<string> parts = str.split(sym, ":")
+        array.push(aSym, array.get(parts, array.size(parts) - 1))
+        matrix.add_row(M, matrix.rows(M), array.from(a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12))
+
+array<string> NAMES = str.split(COLS, ",")
+f_ci(string name) => array.indexof(NAMES, name)
+
+f_val(int r, string name) =>
+    matrix.get(M, r, f_ci(name))
+
+f_hist(float code) =>
+    int c = int(code)
+    int cnt = int(math.floor(c / 100))
+    int bits = c - cnt * 100
+    string s = ""
+    if cnt > 0
+        for k = cnt - 1 to 0
+            int b = int(math.floor(bits / math.pow(2, k))) % 2
+            s += b == 1 ? "🟩" : "🟥"
+    cnt > 0 ? s : "—"
+
+f_fmt(string name, float v) =>
+    string out = "—"
+    if not na(v)
+        out := switch name
+            "UT Signal"          => v > 0 ? (v == 1 ? "Long" : "Long [" + str.tostring(int(v - 1)) + "]") : (v == -1 ? "Short" : "Short [-" + str.tostring(int(-v - 1)) + "]")
+            "Trade History"      => f_hist(v)
+            "Revert Prob"        => str.tostring(v, "0.0") + "%"
+            "Trade Prof"         => str.tostring(v, "0.0") + "%"
+            "Total Trades"       => str.tostring(int(v))
+            "Profit Factor"      => str.tostring(v, "0.00")
+            "Avg Bars in Trades" => str.tostring(v, "0.0")
+            "Price"              => str.tostring(v)
+            => str.tostring(v, "0.00") + (pnlType == "Percent" and name != "Move To Revert" ? "%" : "")
+    out
+
+f_color(string name, float v) =>
+    color c = cText
+    if not na(v)
+        if name == "UT Signal" or name == "Current P&L" or name == "Trade Avg P&L" or name == "Net Profit"
+            c := v > 0 ? cPos : v < 0 ? cNeg : cText
+        else if name == "Profit Factor"
+            c := v >= 1 ? cPos : cNeg
+    c
+
+f_inRange(bool en, string name, float lo, float hi, int r) =>
+    float v = f_val(r, name)
+    not en or name == "Trade History" ? true : not na(v) and v >= lo and v <= hi
+
+f_pass(int r) =>
+    f_inRange(fEn2, col2, fLo2, fHi2, r) and f_inRange(fEn3, col3, fLo3, fHi3, r) and f_inRange(fEn4, col4, fLo4, fHi4, r) and f_inRange(fEn5, col5, fLo5, fHi5, r) and f_inRange(fEn6, col6, fLo6, fHi6, r)
+
+f_sortName() =>
+    sortCol == "Col 02" ? col2 : sortCol == "Col 03" ? col3 : sortCol == "Col 04" ? col4 : sortCol == "Col 05" ? col5 : sortCol == "Col 06" ? col6 : ""
+
+f_order(array<int> rows) =>
+    string sn = f_sortName()
+    array<int> out = rows
+    if sn != "" and array.size(rows) > 1
+        array<float> keys = array.new<float>()
+        for r in rows
+            float v = f_val(r, sn)
+            array.push(keys, na(v) ? (sortDir == "Ascending" ? 1e300 : -1e300) : v)
+        array<int> ix = array.sort_indices(keys, sortDir == "Ascending" ? order.ascending : order.descending)
+        out := array.new<int>()
+        for k in ix
+            array.push(out, array.get(rows, k))
+    out
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Render + alert (last bar only)
+// ─────────────────────────────────────────────────────────────────────────────
+f_pos() =>
+    switch tblPos
+        "Top Left"      => position.top_left
+        "Top Center"    => position.top_center
+        "Top Right"     => position.top_right
+        "Middle Left"   => position.middle_left
+        "Middle Center" => position.middle_center
+        "Bottom Left"   => position.bottom_left
+        "Bottom Center" => position.bottom_center
+        "Bottom Right"  => position.bottom_right
+        => position.middle_right
+f_tsz() =>
+    switch tblSize
+        "Auto"   => size.auto
+        "Huge"   => size.huge
+        "Large"  => size.large
+        "Normal" => size.normal
+        "Tiny"   => size.tiny
+        => size.small
+
+var table T = table.new(f_pos(), 6, 44, border_color=color.new(#1f2937, 0), border_width=1)
+
+f_cell(int c, int r, string s, color tc, color bg) =>
+    table.cell(T, c, r, s, text_color=tc, bgcolor=bg, text_size=f_tsz())
+
+f_header(int r, string title) =>
+    f_cell(0, r, title, cText, cHead)
+    f_cell(1, r, col2, cText, cHead)
+    f_cell(2, r, col3, cText, cHead)
+    f_cell(3, r, col4, cText, cHead)
+    f_cell(4, r, col5, cText, cHead)
+    f_cell(5, r, col6, cText, cHead)
+
+f_row(int tr, int r) =>
+    array<string> cs = array.from(col2, col3, col4, col5, col6)
+    array<bool>   es = array.from(fEn2, fEn3, fEn4, fEn5, fEn6)
+    array<float>  ls = array.from(fLo2, fLo3, fLo4, fLo5, fLo6)
+    array<float>  hs = array.from(fHi2, fHi3, fHi4, fHi5, fHi6)
+    f_cell(0, tr, array.get(aSym, r), cText, cCell)
+    for c = 0 to 4
+        string nm = array.get(cs, c)
+        float v = f_val(r, nm)
+        bool hl = array.get(es, c) and nm != "Trade History" and f_inRange(true, nm, array.get(ls, c), array.get(hs, c), r)
+        f_cell(c + 1, tr, f_fmt(nm, v), f_color(nm, v), hl ? cHi : cCell)
+
+if barstate.islast
+    array.clear(aSym)
+    M := matrix.new<float>(0, 13)
+    f_add(e01, s01, pr01,sg01,mv01,pb01,hb01,tt01,cp01,ap01,wp01,pf01,nt01,dd01,ab01)
+    f_add(e02, s02, pr02,sg02,mv02,pb02,hb02,tt02,cp02,ap02,wp02,pf02,nt02,dd02,ab02)
+    f_add(e03, s03, pr03,sg03,mv03,pb03,hb03,tt03,cp03,ap03,wp03,pf03,nt03,dd03,ab03)
+    f_add(e04, s04, pr04,sg04,mv04,pb04,hb04,tt04,cp04,ap04,wp04,pf04,nt04,dd04,ab04)
+    f_add(e05, s05, pr05,sg05,mv05,pb05,hb05,tt05,cp05,ap05,wp05,pf05,nt05,dd05,ab05)
+    f_add(e06, s06, pr06,sg06,mv06,pb06,hb06,tt06,cp06,ap06,wp06,pf06,nt06,dd06,ab06)
+    f_add(e07, s07, pr07,sg07,mv07,pb07,hb07,tt07,cp07,ap07,wp07,pf07,nt07,dd07,ab07)
+    f_add(e08, s08, pr08,sg08,mv08,pb08,hb08,tt08,cp08,ap08,wp08,pf08,nt08,dd08,ab08)
+    f_add(e09, s09, pr09,sg09,mv09,pb09,hb09,tt09,cp09,ap09,wp09,pf09,nt09,dd09,ab09)
+    f_add(e10, s10, pr10,sg10,mv10,pb10,hb10,tt10,cp10,ap10,wp10,pf10,nt10,dd10,ab10)
+    f_add(e11, s11, pr11,sg11,mv11,pb11,hb11,tt11,cp11,ap11,wp11,pf11,nt11,dd11,ab11)
+    f_add(e12, s12, pr12,sg12,mv12,pb12,hb12,tt12,cp12,ap12,wp12,pf12,nt12,dd12,ab12)
+    f_add(e13, s13, pr13,sg13,mv13,pb13,hb13,tt13,cp13,ap13,wp13,pf13,nt13,dd13,ab13)
+    f_add(e14, s14, pr14,sg14,mv14,pb14,hb14,tt14,cp14,ap14,wp14,pf14,nt14,dd14,ab14)
+    f_add(e15, s15, pr15,sg15,mv15,pb15,hb15,tt15,cp15,ap15,wp15,pf15,nt15,dd15,ab15)
+    f_add(e16, s16, pr16,sg16,mv16,pb16,hb16,tt16,cp16,ap16,wp16,pf16,nt16,dd16,ab16)
+    f_add(e17, s17, pr17,sg17,mv17,pb17,hb17,tt17,cp17,ap17,wp17,pf17,nt17,dd17,ab17)
+    f_add(e18, s18, pr18,sg18,mv18,pb18,hb18,tt18,cp18,ap18,wp18,pf18,nt18,dd18,ab18)
+    f_add(e19, s19, pr19,sg19,mv19,pb19,hb19,tt19,cp19,ap19,wp19,pf19,nt19,dd19,ab19)
+    f_add(e20, s20, pr20,sg20,mv20,pb20,hb20,tt20,cp20,ap20,wp20,pf20,nt20,dd20,ab20)
+    f_add(e21, s21, pr21,sg21,mv21,pb21,hb21,tt21,cp21,ap21,wp21,pf21,nt21,dd21,ab21)
+    f_add(e22, s22, pr22,sg22,mv22,pb22,hb22,tt22,cp22,ap22,wp22,pf22,nt22,dd22,ab22)
+    f_add(e23, s23, pr23,sg23,mv23,pb23,hb23,tt23,cp23,ap23,wp23,pf23,nt23,dd23,ab23)
+    f_add(e24, s24, pr24,sg24,mv24,pb24,hb24,tt24,cp24,ap24,wp24,pf24,nt24,dd24,ab24)
+    f_add(e25, s25, pr25,sg25,mv25,pb25,hb25,tt25,cp25,ap25,wp25,pf25,nt25,dd25,ab25)
+    f_add(e26, s26, pr26,sg26,mv26,pb26,hb26,tt26,cp26,ap26,wp26,pf26,nt26,dd26,ab26)
+    f_add(e27, s27, pr27,sg27,mv27,pb27,hb27,tt27,cp27,ap27,wp27,pf27,nt27,dd27,ab27)
+    f_add(e28, s28, pr28,sg28,mv28,pb28,hb28,tt28,cp28,ap28,wp28,pf28,nt28,dd28,ab28)
+    f_add(e29, s29, pr29,sg29,mv29,pb29,hb29,tt29,cp29,ap29,wp29,pf29,nt29,dd29,ab29)
+    f_add(e30, s30, pr30,sg30,mv30,pb30,hb30,tt30,cp30,ap30,wp30,pf30,nt30,dd30,ab30)
+    f_add(e31, s31, pr31,sg31,mv31,pb31,hb31,tt31,cp31,ap31,wp31,pf31,nt31,dd31,ab31)
+    f_add(e32, s32, pr32,sg32,mv32,pb32,hb32,tt32,cp32,ap32,wp32,pf32,nt32,dd32,ab32)
+    f_add(e33, s33, pr33,sg33,mv33,pb33,hb33,tt33,cp33,ap33,wp33,pf33,nt33,dd33,ab33)
+    f_add(e34, s34, pr34,sg34,mv34,pb34,hb34,tt34,cp34,ap34,wp34,pf34,nt34,dd34,ab34)
+    f_add(e35, s35, pr35,sg35,mv35,pb35,hb35,tt35,cp35,ap35,wp35,pf35,nt35,dd35,ab35)
+    f_add(e36, s36, pr36,sg36,mv36,pb36,hb36,tt36,cp36,ap36,wp36,pf36,nt36,dd36,ab36)
+    f_add(e37, s37, pr37,sg37,mv37,pb37,hb37,tt37,cp37,ap37,wp37,pf37,nt37,dd37,ab37)
+    f_add(e38, s38, pr38,sg38,mv38,pb38,hb38,tt38,cp38,ap38,wp38,pf38,nt38,dd38,ab38)
+    f_add(e39, s39, pr39,sg39,mv39,pb39,hb39,tt39,cp39,ap39,wp39,pf39,nt39,dd39,ab39)
+    f_add(e40, s40, pr40,sg40,mv40,pb40,hb40,tt40,cp40,ap40,wp40,pf40,nt40,dd40,ab40)
+    table.clear(T, 0, 0, 5, 43)
+    array<int> fil = array.new<int>()
+    array<int> ovr = array.new<int>()
+    int nRows = array.size(aSym)
+    if nRows > 0
+        for r = 0 to nRows - 1
+            if f_pass(r)
+                array.push(fil, r)
+            else
+                array.push(ovr, r)
+    array<int> filO = f_order(fil)
+    array<int> ovrO = f_order(ovr)
+    int tr = 0
+    f_header(tr, "Filtered (" + str.tostring(array.size(filO)) + ")")
+    tr += 1
+    for r in filO
+        if tr < 43
+            f_row(tr, r)
+            tr += 1
+    if tr < 43
+        f_header(tr, "Overview (" + str.tostring(array.size(ovrO)) + ")")
+        tr += 1
+    for r in ovrO
+        if tr < 44
+            f_row(tr, r)
+            tr += 1
+
+    // Alert: filtered set, bar close
+    string msg = ""
+    for r in filO
+        if alertFmt == "Only Symbol"
+            msg += (msg == "" ? "" : ",") + array.get(aSym, r)
+        else
+            string line = array.get(aSym, r)
+            for nm in array.from(col2, col3, col4, col5, col6)
+                line += "," + f_fmt(nm, f_val(r, nm))
+            msg += "\n" + line
+    if msg != ""
+        string body = alertFmt == "Only Symbol" ? msg : "Symbol," + col2 + "," + col3 + "," + col4 + "," + col5 + "," + col6 + msg
+        alert(body, alert.freq_once_per_bar_close)

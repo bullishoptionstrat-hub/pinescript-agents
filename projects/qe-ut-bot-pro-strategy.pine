@@ -1,0 +1,283 @@
+//@version=6
+strategy("QE UT Bot Pro — Independent Reconstruction", shorttitle="QE UT Pro", overlay=true,
+     pyramiding=0, initial_capital=50000, default_qty_type=strategy.fixed, default_qty_value=1,
+     commission_type=strategy.commission.cash_per_contract, commission_value=2.5,
+     slippage=1, process_orders_on_close=false, calc_on_every_tick=false,
+     max_labels_count=500, use_bar_magnifier=false)
+//@strategy_alert_message {{strategy.order.alert_message}}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Independent implementation of the PUBLICLY DOCUMENTED UT Bot Pro behaviour
+// (QuantNomad docs, Nov-2026). NOT QuantNomad source code. Items marked
+// [ASSUMPTION] are undocumented and were chosen here — validate before use.
+//
+// Execution model: signals evaluate on CONFIRMED bar close; market orders fill
+// at the NEXT bar open (process_orders_on_close=false). Touch/Stop mode uses
+// real stop orders that fill intrabar on the OHLC path (broker emulator).
+// HTF filter uses the PREVIOUS COMPLETED HTF bar (no repaint, ≤1 HTF bar lag).
+// Defaults: 1 contract, $2.50/contract/side, 1 tick slippage — set your own.
+// ─────────────────────────────────────────────────────────────────────────────
+
+// ── Stop Engine
+G1 = "Stop Engine"
+stopEngine  = input.string("ATR", "Stop Engine", options=["ATR", "Smoothed ATR", "StdDev", "Historical Volatility"], group=G1)
+srcChoice   = input.string("close", "Source", options=["close", "open", "high", "low", "hl2", "hlc3", "hlcc4", "ohlc4"], group=G1)
+stopMult    = input.float(1.0, "Stop Multiplier", minval=0.1, step=0.1, group=G1)
+volPeriod   = input.int(10, "Volatility Period", minval=1, group=G1)
+smMethod    = input.string("EMA", "ATR Smoothing", options=["RMA", "SMA", "EMA", "WMA"], group=G1, tooltip="Used only by the Smoothed ATR engine.")
+smLen       = input.int(10, "ATR Smoothing Length", minval=1, group=G1)
+
+// ── Adaptive Logic
+G2 = "Adaptive Logic"
+useAdaptive = input.bool(false, "Use Adaptive Multiplier", group=G2)
+erLen       = input.int(20, "Efficiency Ratio Length", minval=2, group=G2)
+minMult     = input.float(0.8, "Min Mult", minval=0.1, step=0.1, group=G2)
+maxMult     = input.float(2.5, "Max Mult", minval=0.1, step=0.1, group=G2)
+erMapping   = input.string("Wider in trend", "ER Mapping [ASSUMPTION]", options=["Wider in trend", "Tighter in trend"], group=G2,
+     tooltip="Docs do not state the ER→multiplier direction. Wider: min+ER*(max-min). Tighter: max-ER*(max-min). Test both.")
+
+// ── Entry Engine
+G3 = "Entry Engine"
+entryMode   = input.string("Classic Close", "Entry Mode", options=["Classic Close", "Close + Buffer", "X-Bar Confirmation", "Touch / Stop Order"], group=G3)
+bufType     = input.string("Volatility", "Buffer Type", options=["Volatility", "Percent", "Ticks"], group=G3,
+     tooltip="[ASSUMPTION] Volatility = Buffer x stop-engine volatility; Percent = % of close; Ticks = Buffer x mintick.")
+bufVal      = input.float(0.25, "Buffer", minval=0.0, step=0.05, group=G3)
+confBars    = input.int(2, "Confirmation Bars", minval=1, maxval=20, group=G3, tooltip="Closes required AFTER the flip bar.")
+
+// ── HTF Filter
+G4 = "HTF Filter"
+useHTF      = input.bool(false, "Use HTF Confirmation", group=G4)
+htf         = input.timeframe("240", "Higher Timeframe", group=G4)
+
+// ── Exit Engine
+G5 = "Exit Engine"
+exitMode    = input.string("Opposite Signal", "Exit Mode", options=["Opposite Signal", "TSL Stop", "TSL Stop + R:R Target"], group=G5)
+rr          = input.float(2.0, "Risk / Reward", minval=0.1, step=0.1, group=G5)
+
+// ── Backtest Range
+G6 = "Backtesting Range"
+useRange    = input.bool(true, "Use Backtest Date Range", group=G6)
+startTime   = input.time(timestamp("2020-01-01T00:00:00"), "Start Date", group=G6)
+endTime     = input.time(timestamp("2030-01-01T00:00:00"), "End Date", group=G6)
+
+// ── Display
+G7 = "Display"
+showSignals = input.bool(true, "Show Buy/Sell Signals", group=G7)
+showTips    = input.bool(true, "Signal tooltips (hover label)", group=G7)
+colorBars   = input.bool(false, "Color Bars by Trend", group=G7)
+showStop    = input.bool(true, "Show Trailing Stop Line", group=G7)
+showHTFBg   = input.bool(true, "Show HTF Background", group=G7)
+showTarget  = input.bool(true, "Show R:R Target", group=G7)
+showDash    = input.bool(true, "Show Dashboard", group=G7)
+dashPos     = input.string("Top Right", "Dashboard Position", options=["Top Right", "Top Left", "Bottom Right", "Bottom Left"], group=G7)
+dashSize    = input.string("Small", "Dashboard Size", options=["Tiny", "Small", "Normal"], group=G7)
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Core engine (used on the chart and inside the HTF request)
+// ─────────────────────────────────────────────────────────────────────────────
+f_src() =>
+    switch srcChoice
+        "open"  => open
+        "high"  => high
+        "low"   => low
+        "hl2"   => hl2
+        "hlc3"  => hlc3
+        "hlcc4" => hlcc4
+        "ohlc4" => ohlc4
+        => close
+
+f_vol(float s) =>
+    float atrV  = ta.atr(volPeriod)
+    float smR   = ta.rma(atrV, smLen)
+    float smS   = ta.sma(atrV, smLen)
+    float smE   = ta.ema(atrV, smLen)
+    float smW   = ta.wma(atrV, smLen)
+    float sdV   = ta.stdev(s, volPeriod)
+    // [ASSUMPTION] per-bar (non-annualised) log-return stdev, converted to price units
+    float hvV   = ta.stdev(math.log(close / close[1]), volPeriod) * close
+    float smA   = smMethod == "RMA" ? smR : smMethod == "SMA" ? smS : smMethod == "WMA" ? smW : smE
+    stopEngine == "Smoothed ATR" ? smA : stopEngine == "StdDev" ? sdV : stopEngine == "Historical Volatility" ? hvV : atrV
+
+f_mult(float s) =>
+    float net  = math.abs(s - s[erLen])
+    float path = math.sum(math.abs(s - s[1]), erLen)
+    float er   = path > 0 ? math.min(math.max(net / path, 0.0), 1.0) : 0.0
+    float lo   = math.min(minMult, maxMult)
+    float hi   = math.max(minMult, maxMult)
+    float m    = erMapping == "Wider in trend" ? lo + er * (hi - lo) : hi - er * (hi - lo)
+    useAdaptive ? m : stopMult
+
+// Returns [trailing stop, previous stop, trend dir (1/-1/0), volatility, multiplier]
+f_ut() =>
+    float s = f_src()
+    float v = f_vol(s)
+    float m = f_mult(s)
+    float d = v * m
+    var float t = na
+    float p = t
+    t := na(d) ? na : na(p) ? s - d : s > p and s[1] > p ? math.max(p, s - d) : s < p and s[1] < p ? math.min(p, s + d) : s > p ? s - d : s + d
+    var int dir = 0
+    dir := na(t) ? dir : s > t ? 1 : s < t ? -1 : dir
+    [t, p, dir, v, m]
+
+f_htfDirPrev() =>
+    [_t, _p, _d, _v, _m] = f_ut()
+    _d[1]
+
+[tsl, tslPrev, dir, vol, mult] = f_ut()
+src = f_src()
+
+// HTF: previous completed HTF bar → lookahead_on is safe with the [1] offset
+if useHTF and timeframe.in_seconds(htf) < timeframe.in_seconds()
+    runtime.error("Higher Timeframe must be >= chart timeframe.")
+int htfDir = useHTF ? request.security(syminfo.tickerid, htf, f_htfDirPrev(), lookahead=barmerge.lookahead_on) : 0
+bool longOK  = not useHTF or htfDir == 1
+bool shortOK = not useHTF or htfDir == -1
+
+bool inRange = not useRange or (time >= startTime and time < endTime)
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Entry engine — qualified signals (before HTF), evaluated on confirmed closes
+// ─────────────────────────────────────────────────────────────────────────────
+bool flipUp   = dir == 1 and dir[1] == -1
+bool flipDown = dir == -1 and dir[1] == 1
+
+var int  pendDir = 0
+var int  pendCnt = 0
+var bool fired   = false
+if flipUp or flipDown
+    pendDir := dir
+    pendCnt := 0
+    fired   := false
+else if pendDir != 0 and dir == pendDir
+    pendCnt += 1
+
+float bufDist = bufType == "Volatility" ? bufVal * vol : bufType == "Percent" ? close * bufVal / 100.0 : bufVal * syminfo.mintick
+
+bool qBuy  = false
+bool qSell = false
+switch entryMode
+    "Classic Close" =>
+        qBuy  := flipUp
+        qSell := flipDown
+    "Close + Buffer" =>
+        qBuy  := pendDir == 1 and dir == 1 and not fired and src > tsl + bufDist
+        qSell := pendDir == -1 and dir == -1 and not fired and src < tsl - bufDist
+    "X-Bar Confirmation" =>
+        qBuy  := pendDir == 1 and dir == 1 and not fired and pendCnt >= confBars
+        qSell := pendDir == -1 and dir == -1 and not fired and pendCnt >= confBars
+    "Touch / Stop Order" =>
+        qBuy  := flipUp
+        qSell := flipDown
+if qBuy or qSell
+    fired := true
+
+bool buySig  = qBuy and longOK and barstate.isconfirmed
+bool sellSig = qSell and shortOK and barstate.isconfirmed
+bool isTouch = entryMode == "Touch / Stop Order"
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Orders
+// ─────────────────────────────────────────────────────────────────────────────
+var float initStop = na
+var float target   = na
+
+f_json(string evt, string side, float px, float stp, float tgt) =>
+    '{"source":"tradingview","model":"QE_UT_PRO","version":"1.0","event":"' + evt + '","side":"' + side +
+     '","symbol":"' + syminfo.tickerid + '","timeframe":"' + timeframe.period + '","time":' + str.tostring(time_close) +
+     ',"price":' + str.tostring(px, format.mintick) + ',"stop":' + str.tostring(stp, format.mintick) +
+     ',"target":' + (na(tgt) ? 'null' : str.tostring(tgt, format.mintick)) + ',"entry_mode":"' + entryMode +
+     '","exit_mode":"' + exitMode + '","htf":"' + (useHTF ? htf + (htfDir == 1 ? ":BULL" : htfDir == -1 ? ":BEAR" : ":NA") : "OFF") + '"}'
+
+f_tgt(float ep, float stp, int side) =>
+    exitMode == "TSL Stop + R:R Target" ? ep + side * math.abs(ep - stp) * rr : na
+
+if inRange
+    if not isTouch
+        if buySig
+            initStop := tsl
+            target   := f_tgt(close, tsl, 1)
+            strategy.entry("Long", strategy.long, alert_message=f_json("entry", "long", close, tsl, target))
+            alert(f_json("signal", "long", close, tsl, target), alert.freq_once_per_bar_close)
+        if sellSig
+            initStop := tsl
+            target   := f_tgt(close, tsl, -1)
+            strategy.entry("Short", strategy.short, alert_message=f_json("entry", "short", close, tsl, target))
+            alert(f_json("signal", "short", close, tsl, target), alert.freq_once_per_bar_close)
+    else
+        // Touch / Stop: resting stop order at the current stop line (intrabar fill)
+        strategy.cancel("Long")
+        strategy.cancel("Short")
+        if dir == -1 and longOK and strategy.position_size <= 0 and not na(tsl)
+            strategy.entry("Long", strategy.long, stop=tsl, alert_message=f_json("entry", "long", tsl, na, na))
+        if dir == 1 and shortOK and strategy.position_size >= 0 and not na(tsl)
+            strategy.entry("Short", strategy.short, stop=tsl, alert_message=f_json("entry", "short", tsl, na, na))
+else
+    strategy.cancel_all()
+
+// Freeze initial risk on the fill bar using the real average fill price
+bool newLong  = strategy.position_size > 0 and strategy.position_size[1] <= 0
+bool newShort = strategy.position_size < 0 and strategy.position_size[1] >= 0
+if newLong or newShort
+    if isTouch
+        initStop := tslPrev
+    target := f_tgt(strategy.position_avg_price, initStop, newLong ? 1 : -1)
+
+// Opposite-signal exit: qualified opposite signal closes the trade even when
+// the HTF filter blocks the reversal entry (documented behaviour).
+if exitMode == "Opposite Signal" and barstate.isconfirmed and not isTouch
+    if strategy.position_size > 0 and qSell and not shortOK
+        strategy.close("Long", comment="Opp", alert_message=f_json("exit", "long", close, na, na))
+    if strategy.position_size < 0 and qBuy and not longOK
+        strategy.close("Short", comment="Opp", alert_message=f_json("exit", "short", close, na, na))
+if exitMode == "Opposite Signal" and isTouch
+    // in Touch mode the reverse stop entry handles exits; if HTF blocks it, close on the touch
+    if strategy.position_size > 0 and not shortOK
+        strategy.exit("XL", "Long", stop=tsl, alert_message=f_json("exit", "long", tsl, na, na))
+    if strategy.position_size < 0 and not longOK
+        strategy.exit("XS", "Short", stop=tsl, alert_message=f_json("exit", "short", tsl, na, na))
+
+// TSL modes: stop follows the trailing stop; target fixed from INITIAL risk
+if exitMode != "Opposite Signal"
+    if strategy.position_size > 0
+        strategy.exit("XL", "Long", stop=tsl, limit=target, alert_message=f_json("exit", "long", tsl, tsl, target))
+    if strategy.position_size < 0
+        strategy.exit("XS", "Short", stop=tsl, limit=target, alert_message=f_json("exit", "short", tsl, tsl, target))
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Visuals (minimal by default)
+// ─────────────────────────────────────────────────────────────────────────────
+color bullC = color.new(#22c55e, 0)
+color bearC = color.new(#ef4444, 0)
+plot(showStop ? tsl : na, "Trailing Stop", dir == 1 ? bullC : bearC, 1, plot.style_linebr)
+plot(showTarget and strategy.position_size != 0 ? target : na, "R:R Target", color.new(#22c55e, 30), 1, plot.style_linebr)
+barcolor(colorBars ? (dir == 1 ? bullC : dir == -1 ? bearC : na) : na)
+bgcolor(useHTF and showHTFBg ? (htfDir == 1 ? color.new(#22c55e, 92) : htfDir == -1 ? color.new(#ef4444, 92) : na) : na, title="HTF Regime")
+bool plotBuy  = showSignals and (isTouch ? newLong : buySig)
+bool plotSell = showSignals and (isTouch ? newShort : sellSig)
+plotshape(plotBuy, "Buy", shape.labelup, location.belowbar, bullC, text="Buy", textcolor=color.white, size=size.tiny)
+plotshape(plotSell, "Sell", shape.labeldown, location.abovebar, bearC, text="Sell", textcolor=color.white, size=size.tiny)
+
+f_tip(string side, float ep, float stp, float tgt) =>
+    side + " | entry~" + str.tostring(ep, format.mintick) + " (fills next open)\nstop " + str.tostring(stp, format.mintick) +
+     " | target " + (na(tgt) ? "—" : str.tostring(tgt, format.mintick)) + "\nengine " + stopEngine + " x" + str.tostring(mult, "#.##") +
+     "\nentry " + entryMode + " | exit " + exitMode + "\nHTF " + (useHTF ? htf + (htfDir == 1 ? " BULL" : " BEAR") : "OFF")
+if showTips and buySig and not isTouch
+    label.new(bar_index, low, "", style=label.style_none, tooltip=f_tip("LONG", close, tsl, target))
+if showTips and sellSig and not isTouch
+    label.new(bar_index, high, "", style=label.style_none, tooltip=f_tip("SHORT", close, tsl, target))
+
+// Dashboard
+var table dash = table.new(dashPos == "Top Left" ? position.top_left : dashPos == "Bottom Right" ? position.bottom_right : dashPos == "Bottom Left" ? position.bottom_left : position.top_right, 2, 6,
+     bgcolor=color.new(#0b0f17, 10), border_color=color.new(#334155, 0), border_width=1)
+tsz = dashSize == "Tiny" ? size.tiny : dashSize == "Normal" ? size.normal : size.small
+f_row(int r, string k, string v, color c) =>
+    table.cell(dash, 0, r, k, text_color=color.new(#94a3b8, 0), text_size=tsz, text_halign=text.align_left)
+    table.cell(dash, 1, r, v, text_color=c, text_size=tsz, text_halign=text.align_right)
+if showDash and barstate.islast
+    f_row(0, "Trend", dir == 1 ? "Bullish" : dir == -1 ? "Bearish" : "—", dir == 1 ? bullC : bearC)
+    f_row(1, "TSL", str.tostring(tsl, format.mintick), color.white)
+    f_row(2, "Engine", stopEngine, color.white)
+    f_row(3, useAdaptive ? "Adaptive Mult" : "Multiplier", str.tostring(mult, "#.##"), color.white)
+    f_row(4, "Entry", entryMode, color.white)
+    f_row(5, "HTF", useHTF ? htf + (htfDir == 1 ? " Bullish" : htfDir == -1 ? " Bearish" : " n/a") : "OFF", useHTF ? (htfDir == 1 ? bullC : bearC) : color.gray)
