@@ -155,4 +155,45 @@ in `©`/`™`/em-dash/emoji.
 
 ---
 
-_Last updated: 2026-07-23 — added homoglyph gotcha from the ICT Silver Bullet indicator build._
+## Runtime Errors
+
+### RE10045 — "In 'array.get()' function. Index 1 is out of bounds, array size is 1"
+
+**Seen with:** `for k = 0 to nz - 2` comparing neighboring elements, on a bar where the
+array held only one element.
+
+**Why:** a Pine `for` loop with no `by` counts **down** when the end value is below the
+start. `for k = 0 to -1` runs with `k = 0`, then `k = -1`; it is not skipped.
+
+**Fix:** guard the loop on the array size. The same applies to `0 to size - 1` when the
+array can be empty.
+
+```pinescript
+// ✅ CORRECT
+if nz >= 2
+    for k = 0 to nz - 2
+        gap = array.get(lows, k + 1) - array.get(highs, k)
+```
+
+**Related:** if an index is saved in a `var` and the array is later rebuilt (for example
+on a new session), reset the saved index too, or it can point past the new array.
+
+### `call(...)[1]` inside `and` / `or` never sees the previous bar
+
+**Seen with:** `useWin and na(time(...)) and not na(time(...)[1])`, a session-end check
+that never fired.
+
+**Why:** v6 evaluates `and` / `or` lazily, so the last call only runs on some bars and its
+history is not the previous chart bar.
+
+**Fix:** assign the call to a global variable first, then use that variable's history.
+
+```pinescript
+inSess = not na(time(timeframe.period, sess, tz))
+wasInSess = inSess[1]
+sessEnded = not inSess and wasInSess
+```
+
+---
+
+_Last updated: 2026-12-24 — added RE10045 loop and lazy-history gotchas from the Orderflow Sniper HVN fix._
