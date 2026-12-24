@@ -1,0 +1,340 @@
+//@version=6
+indicator("Orderflow Sniper HVN", shorttitle="OF Sniper HVN", overlay=true, max_boxes_count=200, max_lines_count=200, max_labels_count=300, max_bars_back=5000)
+
+// ================== INPUTS ==================
+grpP = "Volume profile (prior session)"
+nBins   = input.int(80, "Profile bins", minval=20, maxval=200, group=grpP)
+hvnK    = input.float(0.5, "HVN threshold (mean + k*stdev)", step=0.1, group=grpP)
+lvnK    = input.float(0.6, "LVN gap threshold (x mean)", step=0.1, group=grpP)
+showNodes = input.bool(true, "Draw HVN boxes / POC", group=grpP)
+
+grpF = "Order flow (lower timeframe)"
+ltf     = input.timeframe("5S", "Flow timeframe", group=grpF)
+
+grpE = "Setup 1: absorption at node edge"
+tolA    = input.float(0.35, "Edge tolerance (x ATR)", step=0.05, group=grpE)
+volMult = input.float(1.2, "Min bar volume (x 20-bar avg)", step=0.1, group=grpE)
+rngMax  = input.float(1.3, "Max bar range (x ATR)", step=0.1, group=grpE)
+shareMin = input.float(0.55, "Min aggressor share absorbed", step=0.05, group=grpE)
+
+grpW = "Setup 2: weak breakout fade"
+brkA    = input.float(0.2, "Breakout distance (x ATR)", step=0.05, group=grpW)
+taper   = input.float(0.9, "Max 3-bar volume (x 20-bar avg)", step=0.1, group=grpW)
+waitBars = input.int(6, "Bars to re-enter node", minval=1, group=grpW)
+
+grpI = "Initiative filter (step aside)"
+initThr = input.float(0.25, "Min |delta| / volume (5 bars)", step=0.05, group=grpI)
+initVol = input.float(1.3, "Min volume (x avg, 5 bars)", step=0.1, group=grpI)
+initMove = input.float(0.8, "Min move (x ATR, 5 bars)", step=0.1, group=grpI)
+
+grpT = "Trade plan"
+stopMin = input.float(0.8, "Min stop distance (x ATR)", step=0.1, group=grpT)
+spreadPts = input.float(0.5, "Stop cushion (points)", step=0.25, group=grpT)
+minRR   = input.float(1.0, "Min RR to TP1", step=0.1, group=grpT)
+notp    = input.float(0.25, "Min TP1 distance (x ATR)", step=0.05, group=grpT)
+tp1pct  = input.float(0.5, "Fraction closed at TP1", minval=0.0, maxval=1.0, step=0.1, group=grpT)
+useWin  = input.bool(true, "Only trade inside window", group=grpT)
+winStr  = input.session("0300-1600", "Trade window", group=grpT)
+tzStr   = input.string("America/New_York", "Window timezone", group=grpT)
+
+grpA = "Alerts"
+alertOn = input.bool(true, "Fire alert() on entries", group=grpA)
+
+// ================== PER-BAR FLOW ==================
+[lO, lC, lV] = request.security_lower_tf(syminfo.tickerid, ltf, [open, close, volume])
+float bBuy = 0.0
+float bSell = 0.0
+if array.size(lV) > 0
+    for i = 0 to array.size(lV) - 1
+        o = array.get(lO, i)
+        c = array.get(lC, i)
+        v = array.get(lV, i)
+        if c > o
+            bBuy += v
+        else if c < o
+            bSell += v
+        else
+            bBuy += v / 2
+            bSell += v / 2
+else
+    // no lower-timeframe data: fall back to bar direction
+    bBuy := close >= open ? volume : 0.0
+    bSell := close < open ? volume : 0.0
+bVol = bBuy + bSell
+atrV = ta.atr(14)
+avgV = ta.sma(volume, 20)
+
+// ================== SESSION + PROFILE ==================
+newDay = timeframe.change("D")
+var array<float> sH = array.new_float()
+var array<float> sL = array.new_float()
+var array<float> sV = array.new_float()
+var array<float> nLo = array.new_float()
+var array<float> nHi = array.new_float()
+var array<float> nPk = array.new_float()
+var array<float> nGap = array.new_float()
+var array<box> nBox = array.new_box()
+var array<line> nLn = array.new_line()
+var float pocPx = na
+
+if newDay
+    // delete old drawings
+    for b in nBox
+        box.delete(b)
+    for l in nLn
+        line.delete(l)
+    array.clear(nBox)
+    array.clear(nLn)
+    array.clear(nLo)
+    array.clear(nHi)
+    array.clear(nPk)
+    array.clear(nGap)
+    pocPx := na
+    cnt = array.size(sH)
+    if cnt > 100
+        lo = array.min(sL)
+        hi = array.max(sH)
+        bs = math.max(syminfo.mintick, math.round((hi - lo) / nBins / syminfo.mintick) * syminfo.mintick)
+        nb = int((hi - lo) / bs) + 1
+        vol = array.new_float(nb, 0.0)
+        for k = 0 to cnt - 1
+            a = int((array.get(sL, k) - lo) / bs)
+            z = int((array.get(sH, k) - lo) / bs)
+            w = z - a + 1
+            for j = a to z
+                array.set(vol, j, array.get(vol, j) + array.get(sV, k) / w)
+        sm = array.new_float(nb, 0.0)
+        for j = 0 to nb - 1
+            array.set(sm, j, (array.get(vol, math.max(j - 1, 0)) + array.get(vol, j) + array.get(vol, math.min(j + 1, nb - 1))) / 3)
+        mean = array.avg(sm)
+        sd = array.stdev(sm, false)
+        thr = mean + hvnK * sd
+        pocBin = array.indexof(sm, array.max(sm))
+        pocPx := lo + (pocBin + 0.5) * bs
+        int zs = -1
+        for j = 0 to nb
+            v = j < nb ? array.get(sm, j) : -1.0
+            if v >= thr and zs < 0
+                zs := j
+            if v < thr and zs >= 0
+                ze = j - 1
+                pk = zs
+                for q = zs to ze
+                    if array.get(sm, q) > array.get(sm, pk)
+                        pk := q
+                array.push(nLo, lo + zs * bs)
+                array.push(nHi, lo + (ze + 1) * bs)
+                array.push(nPk, lo + (pk + 0.5) * bs)
+                array.push(nGap, 0.0)
+                zs := -1
+        // mark LVN gaps between consecutive HVNs
+        nz = array.size(nLo)
+        // guard: "for k = 0 to nz - 2" counts DOWN (0, -1) when nz < 2
+        if nz >= 2
+            for k = 0 to nz - 2
+                a = int((array.get(nHi, k) - lo) / bs)
+                z = int((array.get(nLo, k + 1) - lo) / bs) - 1
+                if z - a + 1 >= 2
+                    mn = array.get(sm, a)
+                    for j = a to z
+                        mn := math.min(mn, array.get(sm, j))
+                    if mn <= lvnK * mean
+                        array.set(nGap, k, 1.0)
+        if showNodes
+            if nz >= 1
+                for k = 0 to nz - 1
+                    array.push(nBox, box.new(bar_index, array.get(nHi, k), bar_index + 1, array.get(nLo, k), border_color=color.new(color.orange, 40), bgcolor=color.new(color.orange, 85), extend=extend.right))
+                    array.push(nLn, line.new(bar_index, array.get(nPk, k), bar_index + 1, array.get(nPk, k), color=color.new(color.orange, 20), style=line.style_dotted, extend=extend.right))
+            array.push(nLn, line.new(bar_index, pocPx, bar_index + 1, pocPx, color=color.yellow, width=2, extend=extend.right))
+    array.clear(sH)
+    array.clear(sL)
+    array.clear(sV)
+array.push(sH, high)
+array.push(sL, low)
+array.push(sV, volume)
+
+// ================== INITIATIVE (step aside) ==================
+dS = math.sum(bBuy - bSell, 5)
+vS = math.sum(bVol, 5)
+mv = close - close[5]
+int initDir = 0
+if vS > 0 and math.abs(dS) / vS >= initThr and vS >= initVol * 5 * avgV and math.abs(mv) >= initMove * atrV and (mv > 0) == (dS > 0)
+    initDir := dS > 0 ? 1 : -1
+vol3 = math.sum(volume, 3) / 3
+prior5 = ta.sma(close, 5)[1]
+// evaluated on every bar so the [1] history below is reliable (v6 "and"/"or" are lazy)
+inSess = not na(time(timeframe.period, winStr, tzStr))
+wasInSess = inSess[1]
+inWin = not useWin or inSess
+endOfWin = useWin and not inSess and wasInSess
+
+// ================== TRADE STATE ==================
+var int tDir = 0
+var float tEntry = na
+var float tStop = na
+var float tTp1 = na
+var float tTp2 = na
+var float tRisk = na
+var bool tP1 = false
+var string tType = ""
+var line lnStop = na
+var line lnTp1 = na
+var line lnTp2 = na
+var int nTr = 0
+var int nWin = 0
+var float sumR = 0.0
+var float armI = na
+var int armZ = -1
+var int armDir = 0
+var float armExt = na
+// node indexes change with each new profile, so drop any setup armed on the old one
+if newDay
+    armI := na
+    armZ := -1
+
+float closedR = na
+string closedTag = ""
+
+if barstate.isconfirmed and tDir != 0
+    stopHit = tDir == 1 ? low <= tStop : high >= tStop
+    tp1Hit = tDir == 1 ? high >= tTp1 : low <= tTp1
+    tp2Hit = tDir == 1 ? high >= tTp2 : low <= tTp2
+    rrTp1 = (tTp1 - tEntry) * tDir / tRisk
+    rrTp2 = (tTp2 - tEntry) * tDir / tRisk
+    if stopHit
+        closedR := tP1 ? tp1pct * rrTp1 : -1.0
+        closedTag := tP1 ? "BE" : "SL"
+    else
+        if not tP1 and tp1Hit
+            tP1 := true
+            tStop := tEntry
+            line.set_y1(lnStop, tStop)
+            line.set_y2(lnStop, tStop)
+        if tP1 and tp2Hit
+            closedR := tp1pct * rrTp1 + (1 - tp1pct) * rrTp2
+            closedTag := "TP2"
+        else if endOfWin or newDay
+            rrNow = (close - tEntry) * tDir / tRisk
+            closedR := tP1 ? tp1pct * rrTp1 + (1 - tp1pct) * rrNow : rrNow
+            closedTag := "SESS"
+    if not na(closedR)
+        nTr += 1
+        nWin += closedR > 0 ? 1 : 0
+        sumR += closedR
+        label.new(bar_index, close, closedTag + " " + str.tostring(closedR, "#.00") + "R", style=label.style_label_left, color=closedR > 0 ? color.new(color.green, 20) : color.new(color.red, 20), textcolor=color.white, size=size.tiny)
+        line.set_x2(lnStop, bar_index)
+        line.set_x2(lnTp1, bar_index)
+        line.set_x2(lnTp2, bar_index)
+        line.set_extend(lnStop, extend.none)
+        line.set_extend(lnTp1, extend.none)
+        line.set_extend(lnTp2, extend.none)
+        tDir := 0
+
+// ================== SIGNALS ==================
+int sDir = 0
+string sTyp = ""
+float sBase = na
+float sTp1 = na
+float sTp2 = na
+nz2 = array.size(nLo)
+if barstate.isconfirmed and tDir == 0 and nz2 >= 2 and inWin and bar_index > 25 and not newDay
+    rng = high - low
+    tol = tolA * atrV
+    // ---- Setup 1: absorption at node edge ----
+    for k = 0 to nz2 - 1
+        hiK = array.get(nHi, k)
+        loK = array.get(nLo, k)
+        gapUp = array.get(nGap, k) == 1.0
+        // long: tested top edge from above, sells absorbed, thin gap to the next node above
+        if gapUp and k < nz2 - 1 and prior5 > hiK and math.abs(low - hiK) <= tol and low >= hiK - tol
+            ok = bSell / math.max(bVol, 1) >= shareMin and volume >= volMult * avgV and rng <= rngMax * atrV and close >= hiK - tol / 2 and close > low + 0.4 * rng
+            if ok and initDir != -1
+                sDir := 1
+                sTyp := "ABS"
+                sBase := math.min(low, hiK)
+                sTp1 := array.get(nLo, k + 1)
+                sTp2 := array.get(nPk, k + 1)
+                break
+        // short: tested bottom edge from below, buys absorbed, thin gap to the node below
+        if k > 0 and array.get(nGap, k - 1) == 1.0 and prior5 < loK and math.abs(high - loK) <= tol and high <= loK + tol
+            ok = bBuy / math.max(bVol, 1) >= shareMin and volume >= volMult * avgV and rng <= rngMax * atrV and close <= loK + tol / 2 and close < high - 0.4 * rng
+            if ok and initDir != 1
+                sDir := -1
+                sTyp := "ABS"
+                sBase := math.max(high, loK)
+                sTp1 := array.get(nHi, k - 1)
+                sTp2 := array.get(nPk, k - 1)
+                break
+    // ---- Setup 2: weak breakout fade ----
+    if sDir == 0
+        if not na(armI) and bar_index - armI <= waitBars
+            zHi = array.get(nHi, armZ)
+            zLo = array.get(nLo, armZ)
+            armExt := armDir == -1 ? math.max(armExt, high) : math.min(armExt, low)
+            if armDir == -1 and close < zHi and initDir != 1
+                sDir := -1
+                sTyp := "FADE"
+                sBase := armExt
+                sTp1 := array.get(nPk, armZ)
+                sTp2 := zLo
+                armI := na
+            else if armDir == 1 and close > zLo and initDir != -1
+                sDir := 1
+                sTyp := "FADE"
+                sBase := armExt
+                sTp1 := array.get(nPk, armZ)
+                sTp2 := zHi
+                armI := na
+        else
+            armI := na
+            for k = 0 to nz2 - 1
+                zHi = array.get(nHi, k)
+                zLo = array.get(nLo, k)
+                if close > zHi + brkA * atrV and close[1] <= zHi + brkA * atrV and vol3 <= taper * avgV and initDir != 1 and bBuy > bSell
+                    armI := bar_index
+                    armZ := k
+                    armDir := -1
+                    armExt := high
+                    break
+                if close < zLo - brkA * atrV and close[1] >= zLo - brkA * atrV and vol3 <= taper * avgV and initDir != -1 and bSell > bBuy
+                    armI := bar_index
+                    armZ := k
+                    armDir := 1
+                    armExt := low
+                    break
+    if sDir != 0
+        e = close
+        dist = math.max(math.abs(e - sBase), stopMin * atrV) + spreadPts
+        d1 = (sTp1 - e) * sDir
+        d2 = (sTp2 - e) * sDir
+        if d1 >= notp * atrV and d2 > d1 and d1 / dist >= minRR
+            tDir := sDir
+            tEntry := e
+            tRisk := dist
+            tStop := e - sDir * dist
+            tTp1 := sTp1
+            tTp2 := sTp2
+            tP1 := false
+            tType := sTyp
+            lnStop := line.new(bar_index, tStop, bar_index + 1, tStop, color=color.red, extend=extend.right)
+            lnTp1 := line.new(bar_index, tTp1, bar_index + 1, tTp1, color=color.green, extend=extend.right)
+            lnTp2 := line.new(bar_index, tTp2, bar_index + 1, tTp2, color=color.teal, extend=extend.right)
+            label.new(bar_index, sDir == 1 ? low : high, (sDir == 1 ? "LONG " : "SHORT ") + sTyp, style=sDir == 1 ? label.style_label_up : label.style_label_down, color=sDir == 1 ? color.green : color.red, textcolor=color.white, size=size.small)
+            if alertOn
+                alert((sDir == 1 ? "LONG " : "SHORT ") + sTyp + " " + syminfo.ticker + " entry " + str.tostring(e, format.mintick) + " stop " + str.tostring(tStop, format.mintick) + " tp1 " + str.tostring(tTp1, format.mintick) + " tp2 " + str.tostring(tTp2, format.mintick), alert.freq_once_per_bar_close)
+
+// ================== STATS TABLE ==================
+var table tb = table.new(position.top_right, 2, 5, bgcolor=color.new(color.black, 20), border_width=1)
+if barstate.islast
+    table.cell(tb, 0, 0, "OF Sniper HVN", text_color=color.white, text_size=size.small)
+    table.cell(tb, 1, 0, nz2 >= 2 ? str.tostring(nz2) + " nodes" : "no profile", text_color=color.orange, text_size=size.small)
+    table.cell(tb, 0, 1, "Position", text_color=color.white, text_size=size.small)
+    table.cell(tb, 1, 1, tDir == 0 ? "flat" : (tDir == 1 ? "LONG " : "SHORT ") + tType, text_color=tDir == 1 ? color.lime : tDir == -1 ? color.red : color.gray, text_size=size.small)
+    table.cell(tb, 0, 2, "Trades", text_color=color.white, text_size=size.small)
+    table.cell(tb, 1, 2, str.tostring(nTr), text_color=color.white, text_size=size.small)
+    table.cell(tb, 0, 3, "Win %", text_color=color.white, text_size=size.small)
+    table.cell(tb, 1, 3, nTr > 0 ? str.tostring(nWin / nTr * 100, "#") + "%" : "-", text_color=color.white, text_size=size.small)
+    table.cell(tb, 0, 4, "Total R", text_color=color.white, text_size=size.small)
+    table.cell(tb, 1, 4, str.tostring(sumR, "#.0"), text_color=sumR >= 0 ? color.lime : color.red, text_size=size.small)
+
+plot(pocPx, "Prior POC", color=color.new(color.yellow, 100))
